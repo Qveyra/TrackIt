@@ -1,0 +1,35 @@
+FROM node:22-bookworm-slim AS builder
+WORKDIR /app
+# bcrypt is a native addon; build tools are needed during npm ci.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
+COPY package.json package-lock.json ./
+COPY apps/api/package.json ./apps/api/
+COPY apps/web/package.json ./apps/web/
+COPY packages/config/package.json ./packages/config/
+COPY packages/types/package.json ./packages/types/
+RUN npm ci
+COPY apps/api ./apps/api
+COPY packages ./packages
+RUN npm run build --workspace=@trackit/types \
+  && npm run build --workspace=api
+
+FROM node:22-bookworm-slim AS runner
+WORKDIR /app
+ENV NODE_ENV=production PORT=4000
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd --system --gid 1001 nodejs \
+  && useradd --system --uid 1001 --gid nodejs trackit
+# Copying the builder's node_modules preserves native bcrypt and workspace symlinks.
+COPY --from=builder --chown=trackit:nodejs /app/node_modules ./node_modules
+COPY --from=builder --chown=trackit:nodejs /app/package.json ./package.json
+COPY --from=builder --chown=trackit:nodejs /app/apps/api/package.json ./apps/api/package.json
+COPY --from=builder --chown=trackit:nodejs /app/apps/api/dist ./apps/api/dist
+COPY --from=builder --chown=trackit:nodejs /app/packages/types/package.json ./packages/types/package.json
+COPY --from=builder --chown=trackit:nodejs /app/packages/types/dist ./packages/types/dist
+USER trackit
+EXPOSE 4000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1 || exit 1
+CMD ["node", "apps/api/dist/main.js"]

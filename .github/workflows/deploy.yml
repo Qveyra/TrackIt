@@ -1,0 +1,149 @@
+name: Deploy TrackIt to home server
+
+on:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+    inputs:
+      api_tag:
+        description: "Existing API tag to deploy (blank = build new)"
+        required: false
+      web_tag:
+        description: "Existing WEB tag to deploy (blank = build new)"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-trackit-home-server
+  cancel-in-progress: false
+
+env:
+  GHCR_OWNER: aarogyaojha
+  IMAGE_API: trackit-api
+  IMAGE_WEB: trackit-web
+  NEXT_PUBLIC_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}
+
+jobs:
+  build-push:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.api_tag == '' || github.event.inputs.web_tag == '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      api_tag: ${{ steps.vars.outputs.api_tag }}
+      web_tag: ${{ steps.vars.outputs.web_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve tags
+        id: vars
+        run: |
+          echo "api_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "web_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push API
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.api
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/${{ env.GHCR_OWNER }}/${{ env.IMAGE_API }}:${{ steps.vars.outputs.api_tag }}
+            ghcr.io/${{ env.GHCR_OWNER }}/${{ env.IMAGE_API }}:${{ github.ref_name }}
+          cache-from: type=gha,scope=trackit-api
+          cache-to: type=gha,mode=max,scope=trackit-api
+
+      - name: Build and push web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.web
+          push: true
+          platforms: linux/amd64
+          build-args: |
+            NEXT_PUBLIC_API_URL=${{ env.NEXT_PUBLIC_API_URL }}
+          tags: |
+            ghcr.io/${{ env.GHCR_OWNER }}/${{ env.IMAGE_WEB }}:${{ steps.vars.outputs.web_tag }}
+            ghcr.io/${{ env.GHCR_OWNER }}/${{ env.IMAGE_WEB }}:${{ github.ref_name }}
+          cache-from: type=gha,scope=trackit-web
+          cache-to: type=gha,mode=max,scope=trackit-web
+
+  deploy:
+    needs: build-push
+    if: ${{ !cancelled() && (needs.build-push.result == 'success' || needs.build-push.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.ref_name == 'main' && 'home-server' || 'home-server-dev' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image tags
+        id: tag
+        env:
+          INPUT_API_TAG: ${{ github.event.inputs.api_tag }}
+          INPUT_WEB_TAG: ${{ github.event.inputs.web_tag }}
+          BUILT_API_TAG: ${{ needs.build-push.outputs.api_tag }}
+          BUILT_WEB_TAG: ${{ needs.build-push.outputs.web_tag }}
+        run: |
+          api_tag="${INPUT_API_TAG:-$BUILT_API_TAG}"
+          web_tag="${INPUT_WEB_TAG:-$BUILT_WEB_TAG}"
+          [ -n "$api_tag" ] || { echo "::error::No API tag resolved"; exit 1; }
+          [ -n "$web_tag" ] || { echo "::error::No WEB tag resolved"; exit 1; }
+          echo "api_tag=$api_tag" >> "$GITHUB_OUTPUT"
+          echo "web_tag=$web_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Validate server secrets
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          [ -n "$SERVER_HOST" ] || { echo "::error::Missing SERVER_HOST secret"; exit 1; }
+          [ -n "$SERVER_USER" ] || { echo "::error::Missing SERVER_USER secret"; exit 1; }
+          [ -n "$SERVER_SSH_KEY" ] || { echo "::error::Missing SERVER_SSH_KEY secret"; exit 1; }
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: ${{ secrets.SERVER_HOST }}
+
+      - name: Encode deploy script
+        run: echo "DEPLOY_SCRIPT_B64=$(base64 -w0 scripts/deploy-trackit.sh)" >> "$GITHUB_ENV"
+
+      - name: Pull images and restart TrackIt via SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          API_TAG: ${{ steps.tag.outputs.api_tag }}
+          WEB_TAG: ${{ steps.tag.outputs.web_tag }}
+          GHCR_OWNER: ${{ env.GHCR_OWNER }}
+          APP_DIR: ${{ vars.SERVER_APP_DIR || '/srv/trackit' }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || '22' }}
+          envs: API_TAG,WEB_TAG,GHCR_OWNER,APP_DIR,DEPLOY_SCRIPT_B64
+          script_stop: true
+          script: |
+            set -euo pipefail
+            cd "$APP_DIR"
+            umask 077
+            printf '%s' "$DEPLOY_SCRIPT_B64" | base64 -d > ./deploy-trackit.sh
+            chmod +x ./deploy-trackit.sh
+            printf 'GHCR_OWNER=%s\nAPI_TAG=%s\nWEB_TAG=%s\n' "$GHCR_OWNER" "$API_TAG" "$WEB_TAG" > deploy.env
+            bash ./deploy-trackit.sh

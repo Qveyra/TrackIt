@@ -1,0 +1,35 @@
+FROM node:22-bookworm-slim AS builder
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY apps/api/package.json ./apps/api/
+COPY apps/web/package.json ./apps/web/
+COPY packages/config/package.json ./packages/config/
+COPY packages/types/package.json ./packages/types/
+RUN npm ci
+COPY apps/web ./apps/web
+COPY packages ./packages
+RUN npm run build --workspace=@trackit/types
+
+# Baked into the browser bundle at build time — cannot be changed at runtime.
+ARG NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build --workspace=web \
+  && test -f apps/web/.next/standalone/apps/web/server.js
+
+FROM node:22-bookworm-slim AS runner
+WORKDIR /app
+ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd --system --gid 1001 nodejs \
+  && useradd --system --uid 1001 --gid nodejs trackit
+COPY --from=builder --chown=trackit:nodejs /app/apps/web/.next/standalone ./
+COPY --from=builder --chown=trackit:nodejs /app/apps/web/.next/static ./apps/web/.next/static
+# Note: apps/web/public does not exist in this repo; if you add static files later,
+# also add: COPY --from=builder --chown=trackit:nodejs /app/apps/web/public ./apps/web/public
+USER trackit
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:3000/ >/dev/null 2>&1 || exit 1
+CMD ["node", "apps/web/server.js"]
